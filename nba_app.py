@@ -2,11 +2,14 @@ from flask import Flask
 import requests
 import numpy as np
 from datetime import datetime
+import os
 
 app = Flask(__name__)
 
+ODDS_API_KEY = os.getenv("ODDS_API_KEY")
+
 scoreboard_url = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
-summary_url = "https://site.web.api.espn.com/apis/site/v2/sports/basketball/nba/summary"
+odds_url = "https://api.the-odds-api.com/v4/sports/basketball_nba/odds"
 
 def clock_to_seconds(clock):
     try:
@@ -33,104 +36,149 @@ def projected_score(score, seconds_left):
         return score
     return round(score * (2880 / seconds_played))
 
-def minutes_to_float(min_text):
+def american_to_implied_prob(odds):
     try:
-        if ":" in min_text:
-            m, s = min_text.split(":")
-            return int(m) + int(s) / 60
-        return float(min_text)
-    except:
-        return 0
-
-def projected_stat(stat, minutes):
-    try:
-        stat = float(stat)
-        minutes = float(minutes)
-        if minutes <= 0:
-            return stat
-        return round(stat * (48 / minutes), 1)
+        odds = float(odds)
+        if odds > 0:
+            return round(100 / (odds + 100) * 100, 2)
+        return round(abs(odds) / (abs(odds) + 100) * 100, 2)
     except:
         return ""
 
-@app.route("/")
-def home():
-    data = requests.get(scoreboard_url, timeout=10).json()
-    games = data.get("events", [])
-
-    if not games:
-        return "<h1>No NBA games found right now.</h1>"
-
-    game = games[0]
-    event_id = game["id"]
-
-    comp = game["competitions"][0]
-    teams = comp["competitors"]
-
-    home = [t for t in teams if t["homeAway"] == "home"][0]
-    away = [t for t in teams if t["homeAway"] == "away"][0]
-
-    home_team = home["team"]["abbreviation"]
-    away_team = away["team"]["abbreviation"]
-
-    home_score = int(home.get("score", 0))
-    away_score = int(away.get("score", 0))
-
-    period = comp["status"].get("period", 0)
-    clock = comp["status"].get("displayClock", "")
-    status = comp["status"]["type"]["description"]
-
-    seconds_left = estimate_seconds_left(period, clock)
-
-    home_win = win_probability(home_score - away_score, seconds_left)
-    away_win = round(100 - home_win, 2)
-
-    projected_home = projected_score(home_score, seconds_left)
-    projected_away = projected_score(away_score, seconds_left)
-
-    player_rows = ""
+def get_live_odds():
+    if not ODDS_API_KEY:
+        return {}
 
     try:
-        summary = requests.get(summary_url, params={"event": event_id}, timeout=10).json()
-        players_data = summary.get("boxscore", {}).get("players", [])
+        params = {
+            "apiKey": ODDS_API_KEY,
+            "regions": "us",
+            "markets": "h2h,spreads,totals",
+            "oddsFormat": "american"
+        }
 
-        for team_block in players_data:
-            team_name = team_block["team"]["abbreviation"]
+        data = requests.get(odds_url, params=params, timeout=10).json()
+        odds_lookup = {}
 
-            for stat_group in team_block.get("statistics", []):
-                labels = stat_group.get("labels", [])
+        for game in data:
+            home_team = game.get("home_team")
+            away_team = game.get("away_team")
 
-                for athlete in stat_group.get("athletes", []):
-                    name = athlete["athlete"]["displayName"]
-                    stats = athlete.get("stats", [])
+            odds_data = {
+                "home_moneyline": "",
+                "away_moneyline": "",
+                "home_implied": "",
+                "away_implied": "",
+                "home_spread": "",
+                "away_spread": "",
+                "total": ""
+            }
 
-                    stat_dict = dict(zip(labels, stats))
+            if not game.get("bookmakers"):
+                continue
 
-                    minutes = minutes_to_float(
-                        stat_dict.get("MIN", stat_dict.get("Min", "0"))
-                    )
+            book = game["bookmakers"][0]
 
-                    pts = stat_dict.get("PTS", "0")
-                    reb = stat_dict.get("REB", "0")
-                    ast = stat_dict.get("AST", "0")
+            for market in book.get("markets", []):
+                if market["key"] == "h2h":
+                    for outcome in market["outcomes"]:
+                        if outcome["name"] == home_team:
+                            odds_data["home_moneyline"] = outcome["price"]
+                            odds_data["home_implied"] = american_to_implied_prob(outcome["price"])
+                        elif outcome["name"] == away_team:
+                            odds_data["away_moneyline"] = outcome["price"]
+                            odds_data["away_implied"] = american_to_implied_prob(outcome["price"])
 
-                    player_rows += f"""
-                    <tr>
-                        <td>{team_name}</td>
-                        <td>{name}</td>
-                        <td>{minutes}</td>
-                        <td>{pts}</td>
-                        <td>{reb}</td>
-                        <td>{ast}</td>
-                        <td>{projected_stat(pts, minutes)}</td>
-                        <td>{projected_stat(reb, minutes)}</td>
-                        <td>{projected_stat(ast, minutes)}</td>
-                    </tr>
-                    """
+                if market["key"] == "spreads":
+                    for outcome in market["outcomes"]:
+                        if outcome["name"] == home_team:
+                            odds_data["home_spread"] = outcome.get("point", "")
+                        elif outcome["name"] == away_team:
+                            odds_data["away_spread"] = outcome.get("point", "")
+
+                if market["key"] == "totals":
+                    for outcome in market["outcomes"]:
+                        odds_data["total"] = outcome.get("point", "")
+
+            odds_lookup[(home_team, away_team)] = odds_data
+
+        return odds_lookup
 
     except Exception as e:
-        player_rows = f"""
+        print("Odds error:", e)
+        return {}
+
+@app.route("/")
+def home():
+    try:
+        data = requests.get(scoreboard_url, timeout=10).json()
+        odds_lookup = get_live_odds()
+    except Exception as e:
+        return f"<h1>Error loading data</h1><p>{e}</p>"
+
+    rows = ""
+
+    for game in data.get("events", []):
+        comp = game["competitions"][0]
+        teams = comp["competitors"]
+
+        home = [t for t in teams if t["homeAway"] == "home"][0]
+        away = [t for t in teams if t["homeAway"] == "away"][0]
+
+        home_abbr = home["team"]["abbreviation"]
+        away_abbr = away["team"]["abbreviation"]
+
+        home_name = home["team"]["displayName"]
+        away_name = away["team"]["displayName"]
+
+        home_score = int(home.get("score", 0))
+        away_score = int(away.get("score", 0))
+
+        period = comp["status"].get("period", 0)
+        clock = comp["status"].get("displayClock", "")
+        status = comp["status"]["type"]["description"]
+
+        seconds_left = estimate_seconds_left(period, clock)
+
+        home_win = win_probability(home_score - away_score, seconds_left)
+        away_win = round(100 - home_win, 2)
+
+        projected_home = projected_score(home_score, seconds_left)
+        projected_away = projected_score(away_score, seconds_left)
+
+        odds = odds_lookup.get((home_name, away_name), {})
+
+        home_implied = odds.get("home_implied", "")
+        away_implied = odds.get("away_implied", "")
+
+        edge = ""
+        try:
+            edge = round(home_win - float(home_implied), 2)
+        except:
+            edge = ""
+
+        rows += f"""
         <tr>
-            <td colspan="9">Player data unavailable from ESPN for this game. Error: {e}</td>
+            <td>{game["shortName"]}</td>
+            <td>{status}</td>
+            <td>{period}</td>
+            <td>{clock}</td>
+            <td>{away_abbr}</td>
+            <td>{away_score}</td>
+            <td>{home_abbr}</td>
+            <td>{home_score}</td>
+            <td>{projected_away}</td>
+            <td>{projected_home}</td>
+            <td>{away_win}%</td>
+            <td>{home_win}%</td>
+            <td>{odds.get("away_moneyline", "")}</td>
+            <td>{odds.get("home_moneyline", "")}</td>
+            <td>{away_implied}%</td>
+            <td>{home_implied}%</td>
+            <td>{odds.get("away_spread", "")}</td>
+            <td>{odds.get("home_spread", "")}</td>
+            <td>{odds.get("total", "")}</td>
+            <td>{edge}</td>
         </tr>
         """
 
@@ -138,7 +186,8 @@ def home():
     <html>
     <head>
         <meta http-equiv="refresh" content="30">
-        <title>NBA Live AI Dashboard</title>
+        <title>NBA AI Dashboard</title>
+
         <style>
             body {{
                 font-family: Arial, sans-serif;
@@ -147,26 +196,26 @@ def home():
                 padding: 25px;
             }}
 
-            h1, h2 {{
+            h1 {{
                 color: #f5c542;
             }}
 
             table {{
                 width: 100%;
                 border-collapse: collapse;
-                margin-bottom: 35px;
                 background-color: #1b1b1b;
+                font-size: 13px;
             }}
 
             th {{
                 background-color: #222;
                 color: #f5c542;
-                padding: 10px;
+                padding: 8px;
                 border: 1px solid #444;
             }}
 
             td {{
-                padding: 9px;
+                padding: 7px;
                 text-align: center;
                 border: 1px solid #333;
             }}
@@ -176,21 +225,19 @@ def home():
             }}
 
             .note {{
+                margin-top: 20px;
                 color: #aaa;
-                margin-bottom: 20px;
+                font-size: 14px;
             }}
         </style>
     </head>
 
     <body>
-        <h1>🏀 NBA Live AI Prediction Dashboard</h1>
+        <h1>🏀 NBA Live AI + Betting Odds Dashboard</h1>
 
         <div class="note">
-            Tracking first current game from ESPN scoreboard. Auto-refreshes every 30 seconds.
-            Last updated: {datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")}
+            Auto-refreshes every 30 seconds. Last updated: {datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")}
         </div>
-
-        <h2>Game Projection</h2>
 
         <table>
             <tr>
@@ -202,50 +249,28 @@ def home():
                 <th>Away Score</th>
                 <th>Home</th>
                 <th>Home Score</th>
-                <th>Projected Away</th>
-                <th>Projected Home</th>
+                <th>Proj Away</th>
+                <th>Proj Home</th>
                 <th>Away Win %</th>
                 <th>Home Win %</th>
+                <th>Away ML</th>
+                <th>Home ML</th>
+                <th>Away Implied %</th>
+                <th>Home Implied %</th>
+                <th>Away Spread</th>
+                <th>Home Spread</th>
+                <th>Total</th>
+                <th>Home Edge</th>
             </tr>
-            <tr>
-                <td>{game["shortName"]}</td>
-                <td>{status}</td>
-                <td>{period}</td>
-                <td>{clock}</td>
-                <td>{away_team}</td>
-                <td>{away_score}</td>
-                <td>{home_team}</td>
-                <td>{home_score}</td>
-                <td>{projected_away}</td>
-                <td>{projected_home}</td>
-                <td>{away_win}%</td>
-                <td>{home_win}%</td>
-            </tr>
-        </table>
-
-        <h2>Player Stat Projections</h2>
-
-        <table>
-            <tr>
-                <th>Team</th>
-                <th>Player</th>
-                <th>Minutes</th>
-                <th>PTS</th>
-                <th>REB</th>
-                <th>AST</th>
-                <th>Projected PTS</th>
-                <th>Projected REB</th>
-                <th>Projected AST</th>
-            </tr>
-            {player_rows}
+            {rows}
         </table>
 
         <div class="note">
-            Player projections use current stat × 48 / minutes played.
+            Home Edge = your model's home win probability minus sportsbook implied home probability.
         </div>
     </body>
     </html>
     """
 
 if __name__ == "__main__":
-    app.run(debug=False, port=5000, use_reloader=False)
+    app.run(host="0.0.0.0", port=5000, debug=False)
